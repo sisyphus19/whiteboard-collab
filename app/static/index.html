@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>whiteboard-collab</title>
+<link rel="stylesheet" href="/static/styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🖊️</text></svg>">
+</head>
+<body>
+<header class="bar">
+  <div class="brand">
+    <span class="dot" aria-hidden="true"></span>
+    <h1>whiteboard<span>-collab</span></h1>
+  </div>
+
+  <div class="tools" role="toolbar" aria-label="Drawing tools">
+    <div class="swatches" id="swatches" role="radiogroup" aria-label="Colour"></div>
+
+    <label class="picker" title="Custom colour">
+      <input type="color" id="color-picker" value="#1f2937" aria-label="Custom colour">
+    </label>
+
+    <div class="sizer">
+      <input type="range" id="size" min="1" max="64" value="4" aria-label="Brush size">
+      <span class="size-preview" id="size-preview" aria-hidden="true"></span>
+    </div>
+
+    <button type="button" id="pen" class="tool is-active" aria-pressed="true" title="Pen (P)">Pen</button>
+    <button type="button" id="eraser" class="tool" aria-pressed="false" title="Eraser (E)">Eraser</button>
+    <button type="button" id="clear" class="tool danger" title="Clear the board for everyone">Clear</button>
+  </div>
+
+  <div class="meta">
+    <button type="button" id="share" class="tool ghost" title="Copy a link to this board">Copy link</button>
+    <div class="peers" id="peers" aria-live="polite" aria-label="Participants"></div>
+    <div class="status" id="status" data-state="connecting" aria-live="polite">connecting…</div>
+  </div>
+</header>
+
+<main class="stage">
+  <canvas id="board" aria-label="Shared drawing canvas"></canvas>
+  <p class="hint" id="hint">Draw here — everyone on this link sees it live.</p>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
