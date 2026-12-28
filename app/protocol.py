@@ -119,7 +119,13 @@ class UserInfo(BaseModel):
 
 
 class StrokeData(BaseModel):
-    """A stroke as replayed to a late joiner."""
+    """A stroke as replayed to a late joiner.
+
+    ``seq`` is the board-wide draw order.  It is excluded from serialisation:
+    clients replay strokes in array order and never see it, but the store needs
+    it to reproduce that order across restarts, including for strokes that were
+    started before, yet finished after, another.
+    """
 
     stroke_id: str
     user_id: str
@@ -128,6 +134,7 @@ class StrokeData(BaseModel):
     tool: Tool
     points: list[Point]
     done: bool = False
+    seq: int = Field(default=0, exclude=True)
 
 
 class Limits(BaseModel):

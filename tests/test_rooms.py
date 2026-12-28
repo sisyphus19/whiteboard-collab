@@ -27,7 +27,8 @@ def test_extend_unknown_stroke_is_rejected() -> None:
 def test_extend_after_end_is_rejected() -> None:
     room = _room()
     room.begin_stroke("u1", "s1", "#000000", 3, "pen", Point(x=0.0, y=0.0))
-    assert room.end_stroke("u1", "s1") is True
+    finished = room.end_stroke("u1", "s1")
+    assert finished is not None and finished.done is True
     assert room.extend_stroke("u1", "s1", [Point(x=0.2, y=0.2)]) is False
 
 
@@ -68,6 +69,27 @@ def test_departing_user_strokes_are_closed() -> None:
     room = _room()
     room.begin_stroke("u1", "s1", "#000000", 1, "pen", Point(x=0.0, y=0.0))
     room.begin_stroke("u2", "s2", "#000000", 1, "pen", Point(x=0.0, y=0.0))
-    room.close_open_strokes("u1")
+    closed = room.close_open_strokes("u1")
+    assert [s.stroke_id for s in closed] == ["s1"]
     assert room.strokes["u1:s1"].done is True
     assert room.strokes["u2:s2"].done is False
+
+
+def test_end_stroke_of_unknown_stroke_returns_none() -> None:
+    assert _room().end_stroke("u1", "ghost") is None
+
+
+def test_sequence_numbers_follow_draw_order() -> None:
+    room = _room()
+    room.begin_stroke("u1", "a", "#000000", 1, "pen", Point(x=0.0, y=0.0))
+    room.begin_stroke("u2", "b", "#000000", 1, "pen", Point(x=0.0, y=0.0))
+    assert room.strokes["u1:a"].seq == 1
+    assert room.strokes["u2:b"].seq == 2
+
+
+def test_clear_resets_the_sequence() -> None:
+    room = _room()
+    room.begin_stroke("u1", "a", "#000000", 1, "pen", Point(x=0.0, y=0.0))
+    room.clear()
+    room.begin_stroke("u1", "b", "#000000", 1, "pen", Point(x=0.0, y=0.0))
+    assert room.strokes["u1:b"].seq == 1

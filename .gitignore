@@ -10,3 +10,9 @@ venv/
 htmlcov/
 node_modules/
 .DS_Store
+
+# SQLite board storage
+whiteboard.db
+*.db
+*.db-wal
+*.db-shm

@@ -1,9 +1,12 @@
-"""In-process room state and fan-out.
+"""Room state and fan-out.
 
-The whiteboard is deliberately ephemeral: strokes live in this process and are
-gone when it exits.  All fan-out goes through :class:`RoomManager`, which is the
-seam where a Redis pub/sub backend would slot in to support more than one
-worker process.
+Live rooms are held in this process; finished strokes are written through to a
+:class:`~app.store.StrokeStore`, so a board survives both an empty room and a
+restart.  A room is loaded from the store the moment somebody joins it and is
+dropped from memory when the last participant leaves — the strokes stay on disk.
+
+All fan-out goes through :class:`RoomManager`, which is the seam where a Redis
+pub/sub backend would slot in to support more than one worker process.
 
 Each connection owns a bounded outbound queue drained by its own writer task.
 A client that stops reading fills its queue and is disconnected, instead of
@@ -28,6 +31,7 @@ from app.protocol import (
     Tool,
     UserInfo,
 )
+from app.store import NullStrokeStore, StrokeStore
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +119,8 @@ class Room:
     connections: dict[str, Connection] = field(default_factory=dict)
     #: Keyed by ``f"{user_id}:{stroke_id}"``; insertion-ordered, oldest first.
     strokes: dict[str, StrokeData] = field(default_factory=dict)
+    #: Next draw-order number, continued across restarts from the store.
+    next_seq: int = 1
 
     @staticmethod
     def stroke_key(user_id: str, stroke_id: str) -> str:
@@ -132,7 +138,9 @@ class Room:
             width=width,
             tool=tool,
             points=[point],
+            seq=self.next_seq,
         )
+        self.next_seq += 1
         while len(self.strokes) > MAX_STROKES_PER_ROOM:
             self.strokes.pop(next(iter(self.strokes)))
 
@@ -150,21 +158,34 @@ class Room:
             stroke.points.extend(points[:room_for])
         return True
 
-    def end_stroke(self, user_id: str, stroke_id: str) -> bool:
+    def end_stroke(self, user_id: str, stroke_id: str) -> StrokeData | None:
+        """Mark a stroke finished.
+
+        Returns:
+            The finished stroke, ready to persist, or ``None`` if unknown.
+        """
         stroke = self.strokes.get(self.stroke_key(user_id, stroke_id))
         if stroke is None:
-            return False
+            return None
         stroke.done = True
-        return True
+        return stroke
 
-    def close_open_strokes(self, user_id: str) -> None:
-        """Finish any strokes left open by a departing participant."""
+    def close_open_strokes(self, user_id: str) -> list[StrokeData]:
+        """Finish any strokes left open by a departing participant.
+
+        Returns:
+            The strokes that were closed by this call, so they can be stored.
+        """
+        closed: list[StrokeData] = []
         for stroke in self.strokes.values():
             if stroke.user_id == user_id and not stroke.done:
                 stroke.done = True
+                closed.append(stroke)
+        return closed
 
     def clear(self) -> None:
         self.strokes.clear()
+        self.next_seq = 1
 
     def history(self) -> list[StrokeData]:
         return list(self.strokes.values())
@@ -176,9 +197,14 @@ class Room:
 class RoomManager:
     """Owns every room and is the only place that touches shared state."""
 
-    def __init__(self, max_connections_per_room: int = 64) -> None:
+    def __init__(
+        self,
+        store: StrokeStore | None = None,
+        max_connections_per_room: int = 64,
+    ) -> None:
         self._rooms: dict[str, Room] = {}
         self._lock = asyncio.Lock()
+        self.store: StrokeStore = store if store is not None else NullStrokeStore()
         self.max_connections_per_room = max_connections_per_room
 
     # -- membership ---------------------------------------------------------
@@ -189,7 +215,18 @@ class RoomManager:
             The room and the new connection, or ``None`` if the room is full.
         """
         async with self._lock:
-            room = self._rooms.setdefault(room_name, Room(name=room_name))
+            room = self._rooms.get(room_name)
+            if room is None:
+                # First joiner pays for the read; later ones hit memory.
+                strokes, next_seq = await self.store.load_room(room_name)
+                room = Room(
+                    name=room_name,
+                    strokes={Room.stroke_key(s.user_id, s.stroke_id): s for s in strokes},
+                    next_seq=next_seq,
+                )
+                self._rooms[room_name] = room
+                if strokes:
+                    logger.info("restored %d stroke(s) for room %s", len(strokes), room_name)
             if len(room.connections) >= self.max_connections_per_room:
                 return None
             conn = Connection(
@@ -206,15 +243,40 @@ class RoomManager:
         async with self._lock:
             room = self._rooms.get(room_name)
             if room is None:
+                conn.stop()
                 return
             room.connections.pop(conn.user_id, None)
-            room.close_open_strokes(conn.user_id)
-            if not room.connections:
+            orphaned = room.close_open_strokes(conn.user_id)
+            empty = not room.connections
+            if empty:
                 del self._rooms[room_name]
+        # A stroke abandoned mid-draw is still worth keeping.
+        for stroke in orphaned:
+            await self.persist(room_name, stroke)
         conn.stop()
 
     def get(self, room_name: str) -> Room | None:
+        """Return a live room, or ``None`` if nobody is currently in it."""
         return self._rooms.get(room_name)
+
+    # -- persistence --------------------------------------------------------
+    async def persist(self, room_name: str, stroke: StrokeData) -> None:
+        """Write a finished stroke through to the store, never failing a draw."""
+        try:
+            await self.store.save_stroke(room_name, stroke)
+        except Exception:  # pragma: no cover - storage must not break drawing
+            logger.exception("failed to persist stroke %s in %s", stroke.stroke_id, room_name)
+
+    async def forget(self, room_name: str) -> None:
+        """Drop a board's stored strokes after it has been cleared."""
+        try:
+            await self.store.clear_room(room_name)
+        except Exception:  # pragma: no cover
+            logger.exception("failed to clear stored strokes for %s", room_name)
+
+    async def stored_stroke_count(self, room_name: str) -> int:
+        """Return how many strokes are on disk for an inactive board."""
+        return await self.store.count_strokes(room_name)
 
     @property
     def room_count(self) -> int:

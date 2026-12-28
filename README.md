@@ -3,14 +3,17 @@
 A real-time collaborative whiteboard. Several people draw on one shared canvas and
 every stroke appears on everyone else's screen as it is being drawn — not on mouse-up.
 
+Boards are durable: finished strokes are written to SQLite, so a board survives
+everyone leaving and survives a server restart.
+
 Built with **FastAPI + native WebSockets + Pydantic V2** on the server, and a
-dependency-free canvas client. No build step, no database, no message broker.
+dependency-free canvas client. No build step, no message broker.
 
 ```
-┌──────────┐  stroke_start / stroke_points / stroke_end   ┌─────────────────┐
-│ browser  │ ───────────────────────────────────────────► │  FastAPI        │
-│ canvas   │ ◄─────────────────────────────────────────── │  RoomManager    │
-└──────────┘    relayed frames + presence + history       │  (in-process)   │
+┌──────────┐  stroke_start / stroke_points / stroke_end   ┌─────────────────┐     ┌──────────┐
+│ browser  │ ───────────────────────────────────────────► │  FastAPI        │ ──► │  SQLite  │
+│ canvas   │ ◄─────────────────────────────────────────── │  RoomManager    │ ◄── │ (strokes)│
+└──────────┘    relayed frames + presence + history       │  (live rooms)   │     └──────────┘
                                                           └─────────────────┘
 ```
 
@@ -40,6 +43,8 @@ to put people on a separate board; **Copy link** copies the current board's URL.
 - Eraser (`E`) and pen (`P`); **Clear** wipes the board for everyone
 - Late joiners replay the full board; presence avatars show who is connected
 - Automatic reconnect with exponential backoff and an honest connection pill
+- **Durable boards** — strokes are stored, so a board outlives both an empty room
+  and a server restart
 
 **Design details that matter**
 - Coordinates are normalised to 0–1, so clients with different window sizes agree
@@ -53,11 +58,12 @@ to put people on a separate board; **Copy link** copies the current board's URL.
 | File | Responsibility |
 |---|---|
 | `app/protocol.py` | The wire contract: a Pydantic V2 discriminated union validating every inbound frame |
-| `app/rooms.py` | `Connection` (bounded send queue) · `Room` (stroke buffer, members) · `RoomManager` (fan-out) |
+| `app/rooms.py` | `Connection` (bounded send queue) · `Room` (stroke buffer, members) · `RoomManager` (fan-out, write-through) |
+| `app/store.py` | `StrokeStore` protocol with SQLite and null implementations |
 | `app/main.py` | HTTP routes and the `/ws/{room}` endpoint |
 | `app/config.py` | Environment-driven settings |
 | `app/static/` | The client: `index.html`, `styles.css`, `app.js` |
-| `tests/` | Protocol validation, room-state units, and two-client WebSocket tests |
+| `tests/` | Protocol validation, room-state units, store units, two-client WebSocket tests, and restart/persistence tests |
 
 ### Why FastAPI rather than Django + Channels
 
@@ -71,6 +77,29 @@ or an admin; this board needs none.
 FastAPI gives native per-socket coroutines and — the deciding factor — Pydantic V2, which
 turns "validate every frame from an untrusted client" into one discriminated union
 instead of hand-written checks inside a consumer.
+
+### Persistence
+
+A stroke is written through to SQLite **once it is finished** — one row per
+completed stroke, rather than one per pointer batch. A stroke left open when its
+author disconnects is closed and stored too; only a stroke in flight when the
+*process* dies is lost.
+
+A room is read from the store the first time somebody joins it and dropped from
+memory when the last participant leaves; the strokes stay on disk. `Clear` deletes
+them.
+
+Each stroke carries a board-wide `seq` assigned at `stroke_start`, so replay
+order matches **draw** order even when one stroke is finished before another that
+began earlier. That ordering matters: the eraser composites with
+`destination-out`, so a replay in the wrong order would erase the wrong pixels.
+`seq` is excluded from serialisation — clients replay in array order and never
+see it.
+
+SQLite runs in WAL mode with `synchronous=NORMAL`, and all access goes through
+`aiosqlite`, so disk I/O never blocks the event loop. Boards untouched for
+`WHITEBOARD_RETENTION_DAYS` are purged at startup. Set `WHITEBOARD_PERSISTENCE=0`
+for the original ephemeral behaviour.
 
 ### Concurrency and backpressure
 
@@ -123,7 +152,7 @@ All frames are JSON with a `type` discriminator. Points are `{"x": 0..1, "y": 0.
 |---|---|
 | `GET /` | The whiteboard client |
 | `GET /healthz` | Liveness probe + live room count |
-| `GET /api/rooms/{room}` | Participant and stroke counts for an active room |
+| `GET /api/rooms/{room}` | Participant and stroke counts; `active` distinguishes a live board from a merely stored one |
 | `GET /api/limits` | Server-enforced protocol bounds |
 | `GET /docs` | OpenAPI documentation |
 
@@ -134,6 +163,9 @@ All frames are JSON with a `type` discriminator. Points are `{"x": 0..1, "y": 0.
 | `WHITEBOARD_ALLOWED_ORIGINS` | *(empty — allow any)* | Comma-separated origins permitted to open a socket. **Set this in production** to prevent cross-site WebSocket hijacking. |
 | `WHITEBOARD_MAX_CONNECTIONS_PER_ROOM` | `64` | Participants per board |
 | `WHITEBOARD_MAX_ROOMS` | `200` | Simultaneously live boards |
+| `WHITEBOARD_PERSISTENCE` | `1` | Set to `0` for ephemeral boards (no database) |
+| `WHITEBOARD_DB_PATH` | `whiteboard.db` | SQLite file holding finished strokes |
+| `WHITEBOARD_RETENTION_DAYS` | `30` | Boards untouched this long are purged at startup; `0` disables purging |
 
 ## Tests
 
@@ -141,15 +173,19 @@ All frames are JSON with a `type` discriminator. Points are `{"x": 0..1, "y": 0.
 pip install -r requirements-dev.txt && pytest
 ```
 
-46 tests cover protocol validation, room-state limits and eviction, live relay between
-two clients, history replay for late joiners, presence, and error handling.
+69 tests cover protocol validation, room-state limits and eviction, store round-trips
+and retention, live relay between two clients, history replay for late joiners,
+presence, error handling, and boards surviving a restart.
 
 ## Known limits
 
 - **Single process.** State lives in memory, so two uvicorn workers mean two unrelated
   boards. Fan-out is deliberately confined to `RoomManager`, which is where a Redis
   pub/sub backend would slot in.
-- **Not persistent.** A room disappears when its last participant leaves.
+- **A stroke in flight is lost** if the process dies mid-draw; only finished strokes
+  are written.
 - **No undo/redo** and no auth — strokes are append-only and anyone with the link can draw.
+- SQLite is a deliberate fit for one process. Multi-process deployment needs both the
+  Redis fan-out above and a client/server database.
 - Erasing composites with `destination-out`, so it erases pixels rather than removing
   stroke objects; a late joiner replays strokes in order and sees the same result.

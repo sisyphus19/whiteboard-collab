@@ -3,19 +3,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app, manager
-
-
-@pytest.fixture()
-def client() -> Iterator[TestClient]:
-    with TestClient(app) as test_client:
-        yield test_client
+from tests.conftest import manager_of
 
 
 def _drain_until(ws: Any, wanted: str, limit: int = 20) -> dict[str, Any]:
@@ -138,8 +131,9 @@ def test_clear_is_broadcast_to_everyone_including_sender(client: TestClient) -> 
         a.send_json({"type": "clear"})
         assert _drain_until(a, "cleared")["type"] == "cleared"
         assert _drain_until(b, "cleared")["type"] == "cleared"
-        assert manager.get("wipe") is not None
-        assert len(manager.get("wipe").strokes) == 0
+        room = manager_of(client).get("wipe")
+        assert room is not None
+        assert len(room.strokes) == 0
 
 
 def test_presence_join_and_leave(client: TestClient) -> None:
@@ -182,12 +176,14 @@ def test_invalid_room_name_is_refused(client: TestClient) -> None:
 def test_room_is_discarded_when_empty(client: TestClient) -> None:
     with client.websocket_connect("/ws/ephemeral") as ws:
         _drain_until(ws, "welcome")
-        assert manager.get("ephemeral") is not None
-    assert manager.get("ephemeral") is None
+        assert manager_of(client).get("ephemeral") is not None
+    assert manager_of(client).get("ephemeral") is None
 
 
 def test_http_routes(client: TestClient) -> None:
-    assert client.get("/healthz").json()["status"] == "ok"
+    health = client.get("/healthz").json()
+    assert health["status"] == "ok"
+    assert health["persistence"] is True
     assert client.get("/api/limits").json()["max_points_per_message"] == 128
     assert client.get("/api/rooms/nosuchroom").status_code == 404
     index = client.get("/")
@@ -197,4 +193,4 @@ def test_http_routes(client: TestClient) -> None:
     with client.websocket_connect("/ws/stats") as ws:
         _drain_until(ws, "welcome")
         stats = client.get("/api/rooms/stats").json()
-        assert stats == {"room": "stats", "users": 1, "strokes": 0}
+        assert stats == {"room": "stats", "users": 1, "strokes": 0, "active": True}
