@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
 from app import __version__
+from app.bus import MessageBus, build_bus
 from app.config import Settings, get_settings
 from app.protocol import (
     ClearBoard,
@@ -32,7 +33,6 @@ from app.protocol import (
     StrokePoints,
     StrokeStart,
     UserJoined,
-    UserLeft,
     Welcome,
 )
 from app.rooms import Connection, Room, RoomManager
@@ -57,25 +57,35 @@ class Health(BaseModel):
     version: str
     rooms: int
     persistence: bool
+    fanout: str
 
 
 def _valid_room_name(room_name: str) -> bool:
     return 1 <= len(room_name) <= 32 and all(ch.isalnum() or ch in "-_" for ch in room_name)
 
 
-def create_app(settings: Settings | None = None, store: StrokeStore | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    store: StrokeStore | None = None,
+    bus: MessageBus | None = None,
+) -> FastAPI:
     """Build the application.
 
     Args:
         settings: Overrides the environment-derived configuration.
         store: Overrides the configured persistence backend; tests pass a
             temporary SQLite file or a null store here.
+        bus: Overrides the configured fan-out transport; tests pass a bus
+            sharing a fake Redis server here.
     """
     settings = settings or get_settings()
     store = store or build_store(
         enabled=settings.persistence_enabled, path=settings.database_path
     )
-    manager = RoomManager(store=store, max_connections_per_room=settings.max_connections_per_room)
+    bus = bus or build_bus(settings.redis_url)
+    manager = RoomManager(
+        store=store, bus=bus, max_connections_per_room=settings.max_connections_per_room
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -83,9 +93,13 @@ def create_app(settings: Settings | None = None, store: StrokeStore | None = Non
         purged = await store.purge_older_than(settings.retention_days)
         if purged:
             logger.info("startup purge removed %d stale board(s)", purged)
+        await bus.connect()
+        await bus.subscribe(manager.apply_remote)
         try:
             yield
         finally:
+            await manager.drain()
+            await bus.close()
             await store.close()
 
     application = FastAPI(
@@ -98,6 +112,7 @@ def create_app(settings: Settings | None = None, store: StrokeStore | None = Non
     application.state.settings = settings
     application.state.manager = manager
     application.state.store = store
+    application.state.bus = bus
 
     # -- HTTP ---------------------------------------------------------------
     @application.get("/", include_in_schema=False)
@@ -113,6 +128,7 @@ def create_app(settings: Settings | None = None, store: StrokeStore | None = Non
             version=__version__,
             rooms=manager.room_count,
             persistence=settings.persistence_enabled,
+            fanout="redis" if bus.distributed else "local",
         )
 
     @application.get("/api/rooms/{room_name}", response_model=RoomStats, tags=["rooms"])
@@ -121,7 +137,10 @@ def create_app(settings: Settings | None = None, store: StrokeStore | None = Non
         room = manager.get(room_name)
         if room is not None:
             return RoomStats(
-                room=room_name, users=len(room.connections), strokes=len(room.strokes), active=True
+                room=room_name,
+                users=len(await manager.members(room)),
+                strokes=len(room.strokes),
+                active=True,
             )
         stored = await manager.stored_stroke_count(room_name)
         if stored == 0:
@@ -161,7 +180,8 @@ def create_app(settings: Settings | None = None, store: StrokeStore | None = Non
                     tool=message.tool,
                     point=message.point,
                 ).model_dump_json()
-                await manager.broadcast(room, payload, exclude=conn.user_id)
+                started = room.strokes[Room.stroke_key(conn.user_id, message.stroke_id)]
+                await manager.dispatch(room, payload, exclude=conn.user_id, seq=started.seq)
 
             case StrokePoints():
                 if not room.extend_stroke(conn.user_id, message.stroke_id, message.points):
@@ -174,7 +194,7 @@ def create_app(settings: Settings | None = None, store: StrokeStore | None = Non
                 payload = RelayedStrokePoints(
                     user_id=conn.user_id, stroke_id=message.stroke_id, points=message.points
                 ).model_dump_json()
-                await manager.broadcast(room, payload, exclude=conn.user_id)
+                await manager.dispatch(room, payload, exclude=conn.user_id)
 
             case StrokeEnd():
                 stroke = room.end_stroke(conn.user_id, message.stroke_id)
@@ -183,14 +203,14 @@ def create_app(settings: Settings | None = None, store: StrokeStore | None = Non
                 payload = RelayedStrokeEnd(
                     user_id=conn.user_id, stroke_id=message.stroke_id
                 ).model_dump_json()
-                await manager.broadcast(room, payload, exclude=conn.user_id)
+                await manager.dispatch(room, payload, exclude=conn.user_id)
                 # Write through only once a stroke is complete.
                 await manager.persist(room.name, stroke)
 
             case ClearBoard():
                 room.clear()
                 await manager.forget(room.name)
-                await manager.broadcast(room, Cleared(user_id=conn.user_id).model_dump_json())
+                await manager.dispatch(room, Cleared(user_id=conn.user_id).model_dump_json())
 
             case Ping():
                 conn.enqueue(Pong().model_dump_json())
@@ -229,11 +249,11 @@ def create_app(settings: Settings | None = None, store: StrokeStore | None = Non
                 Welcome(
                     user_id=conn.user_id,
                     room=room_name,
-                    users=room.members(),
+                    users=await manager.members(room),
                     strokes=room.history(),
                 ).model_dump_json()
             )
-            await manager.broadcast(
+            await manager.dispatch(
                 room, UserJoined(user=conn.info).model_dump_json(), exclude=conn.user_id
             )
 
@@ -246,9 +266,9 @@ def create_app(settings: Settings | None = None, store: StrokeStore | None = Non
             # Starlette raises RuntimeError when sending on an already-closed socket.
             logger.info("socket closed for %s: %s", conn.user_id, group.exceptions[0])
         finally:
-            await manager.leave(room_name, conn)
-            if room.connections:
-                await manager.broadcast(room, UserLeft(user_id=conn.user_id).model_dump_json())
+            # Detached: this task is being cancelled, and the departure notice
+            # still has to reach the other workers.
+            manager.spawn(manager.depart(room_name, room, conn))
 
     return application
 
@@ -258,3 +278,4 @@ app = create_app()
 #: Convenience aliases for the default application.
 settings: Settings = app.state.settings
 manager: RoomManager = app.state.manager
+bus: MessageBus = app.state.bus

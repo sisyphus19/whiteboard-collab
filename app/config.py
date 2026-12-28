@@ -57,6 +57,8 @@ class Settings:
         database_path: SQLite file holding finished strokes.
         retention_days: Boards untouched for this long are purged at startup.
             Zero or less disables purging.
+        redis_url: Redis connection for cross-process fan-out.  Empty keeps the
+            single-process bus, where each worker holds its own boards.
     """
 
     allowed_origins: list[str] = field(default_factory=lambda: _env_list("WHITEBOARD_ALLOWED_ORIGINS"))
@@ -73,6 +75,7 @@ class Settings:
     retention_days: float = field(
         default_factory=lambda: _env_float("WHITEBOARD_RETENTION_DAYS", 30.0)
     )
+    redis_url: str = field(default_factory=lambda: os.environ.get("WHITEBOARD_REDIS_URL", ""))
 
     def origin_allowed(self, origin: str | None) -> bool:
         """Return whether a WebSocket handshake ``Origin`` is acceptable."""

@@ -5,8 +5,10 @@ Live rooms are held in this process; finished strokes are written through to a
 restart.  A room is loaded from the store the moment somebody joins it and is
 dropped from memory when the last participant leaves — the strokes stay on disk.
 
-All fan-out goes through :class:`RoomManager`, which is the seam where a Redis
-pub/sub backend would slot in to support more than one worker process.
+All fan-out goes through :class:`RoomManager`.  It delivers to this process's
+own sockets and hands the same frame to a :class:`~app.bus.MessageBus`, so other
+workers can relay it to theirs; frames arriving from another worker are applied
+to local room state and relayed on by :meth:`RoomManager.apply_remote`.
 
 Each connection owns a bounded outbound queue drained by its own writer task.
 A client that stops reading fills its queue and is disconnected, instead of
@@ -17,12 +19,16 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import logging
 import secrets
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
+from typing import Any
 
 from fastapi import WebSocket
 
+from app.bus import Envelope, LocalMessageBus, MessageBus
 from app.protocol import (
     MAX_POINTS_PER_STROKE,
     MAX_STROKES_PER_ROOM,
@@ -30,6 +36,7 @@ from app.protocol import (
     StrokeData,
     Tool,
     UserInfo,
+    UserLeft,
 )
 from app.store import NullStrokeStore, StrokeStore
 
@@ -62,6 +69,17 @@ def _friendly_name() -> str:
     """Return a short human-readable label, e.g. ``"Fox 7"``."""
     n = next(_name_counter)
     return f"{_ANIMALS[(n - 1) % len(_ANIMALS)]} {n}"
+
+
+def _color_for(user_id: str) -> str:
+    """Pick a presence colour from the user id.
+
+    Deriving it from the id rather than from the local member count keeps
+    colours stable and spread out when participants are split across workers,
+    which each see only their own share of the room.
+    """
+    digest = sum(user_id.encode()) + len(user_id)
+    return PALETTE[digest % len(PALETTE)]
 
 
 @dataclass(slots=True)
@@ -158,6 +176,54 @@ class Room:
             stroke.points.extend(points[:room_for])
         return True
 
+    def apply_remote_start(
+        self,
+        user_id: str,
+        stroke_id: str,
+        color: str,
+        width: int,
+        tool: Tool,
+        point: Point,
+        seq: int,
+    ) -> None:
+        """Record a stroke begun on another worker, keeping its draw order."""
+        key = self.stroke_key(user_id, stroke_id)
+        self.strokes[key] = StrokeData(
+            stroke_id=stroke_id,
+            user_id=user_id,
+            color=color,
+            width=width,
+            tool=tool,
+            points=[point],
+            seq=seq,
+        )
+        self.next_seq = max(self.next_seq, seq + 1)
+        while len(self.strokes) > MAX_STROKES_PER_ROOM:
+            self.strokes.pop(next(iter(self.strokes)))
+
+    def apply_remote_points(self, user_id: str, stroke_id: str, points: list[Point]) -> None:
+        """Append points from another worker.
+
+        Unlike :meth:`extend_stroke` this is forgiving: a worker that adopted a
+        room mid-stroke never saw the ``stroke_start``, and showing the tail of
+        that stroke beats dropping it.
+        """
+        if self.extend_stroke(user_id, stroke_id, points):
+            return
+        key = self.stroke_key(user_id, stroke_id)
+        if key in self.strokes:  # already finished; nothing to add
+            return
+        self.strokes[key] = StrokeData(
+            stroke_id=stroke_id,
+            user_id=user_id,
+            color="#000000",
+            width=2,
+            tool="pen",
+            points=list(points),
+            seq=self.next_seq,
+        )
+        self.next_seq += 1
+
     def end_stroke(self, user_id: str, stroke_id: str) -> StrokeData | None:
         """Mark a stroke finished.
 
@@ -200,12 +266,16 @@ class RoomManager:
     def __init__(
         self,
         store: StrokeStore | None = None,
+        bus: MessageBus | None = None,
         max_connections_per_room: int = 64,
     ) -> None:
         self._rooms: dict[str, Room] = {}
         self._lock = asyncio.Lock()
         self.store: StrokeStore = store if store is not None else NullStrokeStore()
+        self.bus: MessageBus = bus if bus is not None else LocalMessageBus()
         self.max_connections_per_room = max_connections_per_room
+        #: Detached cleanup tasks, kept referenced so they are not collected.
+        self._background: set[asyncio.Task[None]] = set()
 
     # -- membership ---------------------------------------------------------
     async def join(self, room_name: str, websocket: WebSocket) -> tuple[Room, Connection] | None:
@@ -229,14 +299,20 @@ class RoomManager:
                     logger.info("restored %d stroke(s) for room %s", len(strokes), room_name)
             if len(room.connections) >= self.max_connections_per_room:
                 return None
+            user_id = secrets.token_urlsafe(8)
             conn = Connection(
                 websocket=websocket,
-                user_id=secrets.token_urlsafe(8),
+                user_id=user_id,
                 name=_friendly_name(),
-                color=PALETTE[len(room.connections) % len(PALETTE)],
+                color=_color_for(user_id),
             )
             room.connections[conn.user_id] = conn
-            return room, conn
+            fresh = len(room.connections) == 1
+        if fresh:
+            # This worker now hosts the room, so it needs the room's traffic.
+            await self.bus.listen(room_name)
+        await self.bus.register_user(room_name, conn.info)
+        return room, conn
 
     async def leave(self, room_name: str, conn: Connection) -> None:
         """Remove a connection and discard the room once it is empty."""
@@ -253,11 +329,47 @@ class RoomManager:
         # A stroke abandoned mid-draw is still worth keeping.
         for stroke in orphaned:
             await self.persist(room_name, stroke)
+        await self.bus.unregister_user(room_name, conn.user_id)
+        if empty:
+            await self.bus.unlisten(room_name)
         conn.stop()
 
     def get(self, room_name: str) -> Room | None:
         """Return a live room, or ``None`` if nobody is currently in it."""
         return self._rooms.get(room_name)
+
+    # -- background work ----------------------------------------------------
+    def spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+        """Run a coroutine outside the caller's cancel scope.
+
+        A disconnecting socket is cancelled as it closes, which would abort any
+        ``await`` in its teardown — including the Redis publish that tells other
+        workers somebody left.  Departure work therefore runs detached.
+        """
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def drain(self, timeout: float = 5.0) -> None:
+        """Wait for detached cleanup to finish, at shutdown."""
+        pending = {task for task in self._background if not task.done()}
+        if pending:
+            await asyncio.wait(pending, timeout=timeout)
+
+    async def depart(self, room_name: str, room: Room, conn: Connection) -> None:
+        """Remove a participant and tell this worker and the others."""
+        try:
+            await self.leave(room_name, conn)
+            await self.dispatch(room, UserLeft(user_id=conn.user_id).model_dump_json())
+        except Exception:  # pragma: no cover - teardown must not raise
+            logger.exception("failed to clean up %s leaving %s", conn.user_id, room_name)
+
+    async def members(self, room: Room) -> list[UserInfo]:
+        """Everyone on a board, this worker's users and other workers' alike."""
+        seen = {user.user_id: user for user in await self.bus.members(room.name)}
+        for user in room.members():  # local connections are authoritative
+            seen[user.user_id] = user
+        return list(seen.values())
 
     # -- persistence --------------------------------------------------------
     async def persist(self, room_name: str, stroke: StrokeData) -> None:
@@ -283,8 +395,65 @@ class RoomManager:
         return len(self._rooms)
 
     # -- fan-out ------------------------------------------------------------
+    async def dispatch(
+        self, room: Room, payload: str, *, exclude: str | None = None, seq: int = 0
+    ) -> None:
+        """Relay a frame to this worker's clients and to every other worker."""
+        await self.broadcast(room, payload, exclude=exclude)
+        await self.bus.publish(
+            Envelope(
+                origin=self.bus.instance_id,
+                room=room.name,
+                payload=payload,
+                exclude=exclude,
+                seq=seq,
+            )
+        )
+
+    async def apply_remote(self, envelope: Envelope) -> None:
+        """Apply a frame published by another worker, then relay it locally.
+
+        Frames for rooms this worker does not host are ignored: nobody here is
+        looking at that board, and its strokes are read from the store when
+        somebody does join.
+        """
+        room = self._rooms.get(envelope.room)
+        if room is None:
+            return
+        try:
+            frame = json.loads(envelope.payload)
+        except json.JSONDecodeError:  # pragma: no cover - defensive
+            logger.warning("discarding malformed remote frame for %s", envelope.room)
+            return
+
+        match frame.get("type"):
+            case "stroke_start":
+                room.apply_remote_start(
+                    frame["user_id"],
+                    frame["stroke_id"],
+                    frame["color"],
+                    frame["width"],
+                    frame["tool"],
+                    Point(**frame["point"]),
+                    envelope.seq,
+                )
+            case "stroke_points":
+                room.apply_remote_points(
+                    frame["user_id"],
+                    frame["stroke_id"],
+                    [Point(**p) for p in frame["points"]],
+                )
+            case "stroke_end":
+                room.end_stroke(frame["user_id"], frame["stroke_id"])
+            case "cleared":
+                room.clear()
+            case _:
+                pass  # presence frames carry no board state
+
+        await self.broadcast(room, envelope.payload, exclude=envelope.exclude)
+
     async def broadcast(self, room: Room, payload: str, *, exclude: str | None = None) -> None:
-        """Send one pre-serialised frame to a room, dropping slow clients."""
+        """Send one pre-serialised frame to this worker's clients."""
         too_slow = [
             conn
             for user_id, conn in room.connections.items()

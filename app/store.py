@@ -144,6 +144,10 @@ class SQLiteStrokeStore:
         if self.path.parent != Path(""):
             self.path.parent.mkdir(parents=True, exist_ok=True)
         db = await aiosqlite.connect(self.path)
+        # busy_timeout must come first: switching to WAL needs a brief
+        # exclusive lock, and a second worker starting at the same moment would
+        # otherwise fail outright with "database is locked".
+        await db.execute("PRAGMA busy_timeout=5000")
         # WAL keeps readers from blocking the writer; NORMAL trades a fsync per
         # commit for throughput, risking only the last commits on power loss.
         await db.execute("PRAGMA journal_mode=WAL")

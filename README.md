@@ -4,17 +4,21 @@ A real-time collaborative whiteboard. Several people draw on one shared canvas a
 every stroke appears on everyone else's screen as it is being drawn — not on mouse-up.
 
 Boards are durable: finished strokes are written to SQLite, so a board survives
-everyone leaving and survives a server restart.
+everyone leaving and survives a server restart. With Redis configured, several
+worker processes share one board.
 
 Built with **FastAPI + native WebSockets + Pydantic V2** on the server, and a
 dependency-free canvas client. No build step, no message broker.
 
 ```
 ┌──────────┐  stroke_start / stroke_points / stroke_end   ┌─────────────────┐     ┌──────────┐
-│ browser  │ ───────────────────────────────────────────► │  FastAPI        │ ──► │  SQLite  │
+│ browser  │ ───────────────────────────────────────────► │  worker 1       │ ──► │  SQLite  │
 │ canvas   │ ◄─────────────────────────────────────────── │  RoomManager    │ ◄── │ (strokes)│
-└──────────┘    relayed frames + presence + history       │  (live rooms)   │     └──────────┘
-                                                          └─────────────────┘
+└──────────┘    relayed frames + presence + history       └────────┬────────┘     └────▲─────┘
+                                                                   │ Redis pub/sub     │
+┌──────────┐                                              ┌────────▼────────┐          │
+│ browser  │ ◄──────────────────────────────────────────► │  worker 2       │ ─────────┘
+└──────────┘                                              └─────────────────┘
 ```
 
 ## Quick start
@@ -45,6 +49,7 @@ to put people on a separate board; **Copy link** copies the current board's URL.
 - Automatic reconnect with exponential backoff and an honest connection pill
 - **Durable boards** — strokes are stored, so a board outlives both an empty room
   and a server restart
+- **Scales past one process** — with Redis, workers share boards, presence and history
 
 **Design details that matter**
 - Coordinates are normalised to 0–1, so clients with different window sizes agree
@@ -60,10 +65,11 @@ to put people on a separate board; **Copy link** copies the current board's URL.
 | `app/protocol.py` | The wire contract: a Pydantic V2 discriminated union validating every inbound frame |
 | `app/rooms.py` | `Connection` (bounded send queue) · `Room` (stroke buffer, members) · `RoomManager` (fan-out, write-through) |
 | `app/store.py` | `StrokeStore` protocol with SQLite and null implementations |
+| `app/bus.py` | `MessageBus` protocol with Redis pub/sub and local implementations |
 | `app/main.py` | HTTP routes and the `/ws/{room}` endpoint |
 | `app/config.py` | Environment-driven settings |
 | `app/static/` | The client: `index.html`, `styles.css`, `app.js` |
-| `tests/` | Protocol validation, room-state units, store units, two-client WebSocket tests, and restart/persistence tests |
+| `tests/` | Protocol validation, room-state and store units, bus units, two-client WebSocket tests, restart/persistence tests, and two-worker fan-out tests |
 
 ### Why FastAPI rather than Django + Channels
 
@@ -100,6 +106,33 @@ SQLite runs in WAL mode with `synchronous=NORMAL`, and all access goes through
 `aiosqlite`, so disk I/O never blocks the event loop. Boards untouched for
 `WHITEBOARD_RETENTION_DAYS` are purged at startup. Set `WHITEBOARD_PERSISTENCE=0`
 for the original ephemeral behaviour.
+
+### Running more than one worker
+
+By default a worker holds its boards in its own memory, so two workers mean two
+unrelated boards. Point them at Redis and they share one:
+
+```bash
+WHITEBOARD_REDIS_URL=redis://localhost:6379/0 uvicorn app.main:app --workers 4
+```
+
+Every relayed frame is published to a per-room channel, so a worker receives
+traffic only for the boards it hosts. Receiving workers apply the frame to their
+own room state and relay the bytes on, which means a worker can serve the full
+board to a late joiner even for strokes drawn entirely on another worker.
+Participants live in a Redis hash, so `welcome` lists everybody rather than one
+worker's share; entries belonging to a worker that died are evicted when its
+heartbeat key expires.
+
+Two details worth knowing:
+
+* **Departure is detached.** A closing socket is cancelled as it unwinds, which
+  aborts any `await` in its teardown — including the publish that tells other
+  workers somebody left. Departure cleanup therefore runs as a tracked
+  background task, drained at shutdown.
+* **`busy_timeout` is set before `journal_mode=WAL`.** Switching to WAL takes a
+  brief exclusive lock, so two workers starting at the same instant would
+  otherwise race and one would fail with `database is locked`.
 
 ### Concurrency and backpressure
 
@@ -166,6 +199,7 @@ All frames are JSON with a `type` discriminator. Points are `{"x": 0..1, "y": 0.
 | `WHITEBOARD_PERSISTENCE` | `1` | Set to `0` for ephemeral boards (no database) |
 | `WHITEBOARD_DB_PATH` | `whiteboard.db` | SQLite file holding finished strokes |
 | `WHITEBOARD_RETENTION_DAYS` | `30` | Boards untouched this long are purged at startup; `0` disables purging |
+| `WHITEBOARD_REDIS_URL` | *(empty — single process)* | Redis connection for sharing boards between workers |
 
 ## Tests
 
@@ -173,19 +207,26 @@ All frames are JSON with a `type` discriminator. Points are `{"x": 0..1, "y": 0.
 pip install -r requirements-dev.txt && pytest
 ```
 
-69 tests cover protocol validation, room-state limits and eviction, store round-trips
-and retention, live relay between two clients, history replay for late joiners,
-presence, error handling, and boards surviving a restart.
+85 tests cover protocol validation, room-state limits and eviction, store round-trips
+and retention, bus publish/presence/eviction, live relay between two clients, history
+replay for late joiners, presence, error handling, boards surviving a restart, and two
+workers sharing a board over Redis.
+
+The fan-out tests start a throwaway `redis-server`; they skip themselves if the binary
+is not installed.
 
 ## Known limits
 
-- **Single process.** State lives in memory, so two uvicorn workers mean two unrelated
-  boards. Fan-out is deliberately confined to `RoomManager`, which is where a Redis
-  pub/sub backend would slot in.
 - **A stroke in flight is lost** if the process dies mid-draw; only finished strokes
   are written.
 - **No undo/redo** and no auth — strokes are append-only and anyone with the link can draw.
-- SQLite is a deliberate fit for one process. Multi-process deployment needs both the
-  Redis fan-out above and a client/server database.
+- **A worker that adopts a board mid-stroke** missed that stroke's `stroke_start`, so it
+  renders the tail of it in a default colour until the stroke is redrawn from history.
+- **Concurrent strokes on different workers can tie on `seq`.** Each worker allocates
+  draw order locally and reconciles upward from the bus; two strokes begun in the same
+  instant on different workers may share a number, and their relative order is then
+  arbitrary but stable.
+- **SQLite across workers works on one host**, where WAL and `busy_timeout` handle the
+  contention. Spread workers over several machines and it needs a client/server database.
 - Erasing composites with `destination-out`, so it erases pixels rather than removing
   stroke objects; a late joiner replays strokes in order and sees the same result.
