@@ -16,3 +16,6 @@ whiteboard.db
 *.db
 *.db-wal
 *.db-shm
+
+# Generated export for sending the repo on
+*.bundle
