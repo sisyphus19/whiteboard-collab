@@ -239,3 +239,43 @@ def test_traffic_for_another_board_is_not_delivered(
         # The only frame waiting for b is its own pong: alpha's stroke never came.
         assert json.loads(b.receive_text())["type"] == "pong"
         assert two.app.state.manager.get("beta").history() == []  # type: ignore[attr-defined]
+
+
+def test_undo_crosses_workers_and_stays_scoped(workers: tuple[TestClient, TestClient]) -> None:
+    """A undoes on worker one; worker two drops the stroke but keeps B's."""
+    one, two = workers
+    with one.websocket_connect("/ws/undo") as a, two.websocket_connect("/ws/undo") as b:
+        welcome_a = _drain_until(a, "welcome")
+        _drain_until(b, "welcome")
+
+        for ws, stroke_id in ((a, "from-a"), (b, "from-b")):
+            ws.send_json(
+                {
+                    "type": "stroke_start",
+                    "stroke_id": stroke_id,
+                    "color": "#334455",
+                    "width": 3,
+                    "point": {"x": 0.3, "y": 0.3},
+                }
+            )
+            ws.send_json({"type": "stroke_end", "stroke_id": stroke_id})
+        _drain_until(a, "stroke_end")
+        _drain_until(b, "stroke_end")
+
+        a.send_json({"type": "undo"})
+        undone = _drain_until(b, "undone")
+        assert undone["stroke_id"] == "from-a"
+        assert undone["user_id"] == welcome_a["user_id"]
+        # The sender is told as well, so clear its own confirmation first.
+        assert _drain_until(a, "undone")["stroke_id"] == "from-a"
+
+        room_two = two.app.state.manager.get("undo")  # type: ignore[attr-defined]
+        assert [s.stroke_id for s in room_two.history()] == ["from-b"]
+
+        # B pressing undo takes back B's stroke, never A's.
+        b.send_json({"type": "undo"})
+        assert _drain_until(a, "undone")["stroke_id"] == "from-b"
+
+        a.send_json({"type": "redo"})
+        assert _drain_until(b, "redone")["stroke_id"] == "from-a"
+        assert [s.stroke_id for s in room_two.history()] == ["from-a"]

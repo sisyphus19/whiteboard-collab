@@ -45,6 +45,8 @@ to put people on a separate board; **Copy link** copies the current board's URL.
 - 8 preset colours, plus a full colour picker
 - Adjustable brush size (1–64 px) with a live preview dot
 - Eraser (`E`) and pen (`P`); **Clear** wipes the board for everyone
+- **Undo and redo your own strokes** (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`) — and only
+  your own: one participant can never undo another's work
 - Late joiners replay the full board; presence avatars show who is connected
 - Automatic reconnect with exponential backoff and an honest connection pill
 - **Durable boards** — strokes are stored, so a board outlives both an empty room
@@ -163,6 +165,7 @@ All frames are JSON with a `type` discriminator. Points are `{"x": 0..1, "y": 0.
 | `stroke_points` | `stroke_id`, `points` (1–128) |
 | `stroke_end` | `stroke_id` |
 | `clear` | — |
+| `undo` / `redo` | — (no stroke id: see below) |
 | `ping` | — |
 
 **Server → client**
@@ -173,11 +176,25 @@ All frames are JSON with a `type` discriminator. Points are `{"x": 0..1, "y": 0.
 | `user_joined` / `user_left` | `user` / `user_id` |
 | `stroke_start` / `stroke_points` / `stroke_end` | the client frame plus `user_id` |
 | `cleared` | `user_id` |
+| `undone` / `redone` | `user_id`, `stroke_id` |
 | `pong` | — |
 | `error` | `code`, `detail` |
 
 `stroke_id` is unique per sender, not globally; the server keys strokes by
 `user_id:stroke_id`, so two people drawing at once can never collide.
+
+### Undo and redo
+
+`undo` and `redo` deliberately carry no stroke id. The server resolves the stroke from
+the sending connection — for `undo`, that author's newest finished stroke; for `redo`,
+the oldest of the ones they undid, since undo works backwards. Scope is therefore a
+property of the protocol rather than a check that could be forgotten: there is no way
+to name someone else's stroke.
+
+Unlike drawing frames, the answer goes to the sender as well, because it needs to know
+which stroke moved. An undone stroke is deleted from the store but kept in memory so it
+can come back; drawing again discards it for good, the way an editor forgets its redo
+stack once you make a fresh edit. A stroke still being drawn is never undone.
 
 ## HTTP endpoints
 
@@ -207,10 +224,10 @@ All frames are JSON with a `type` discriminator. Points are `{"x": 0..1, "y": 0.
 pip install -r requirements-dev.txt && pytest
 ```
 
-85 tests cover protocol validation, room-state limits and eviction, store round-trips
+97 tests cover protocol validation, room-state limits and eviction, store round-trips
 and retention, bus publish/presence/eviction, live relay between two clients, history
-replay for late joiners, presence, error handling, boards surviving a restart, and two
-workers sharing a board over Redis.
+replay for late joiners, presence, error handling, boards surviving a restart, undo and
+redo staying with their author, and two workers sharing a board over Redis.
 
 The fan-out tests start a throwaway `redis-server`; they skip themselves if the binary
 is not installed.
@@ -219,7 +236,9 @@ is not installed.
 
 - **A stroke in flight is lost** if the process dies mid-draw; only finished strokes
   are written.
-- **No undo/redo** and no auth — strokes are append-only and anyone with the link can draw.
+- **No auth** — anyone with the link can draw.
+- **Undo belongs to a connection, not a person.** Reconnecting gives you a fresh
+  identity, so you cannot undo strokes you drew before the drop.
 - **A worker that adopts a board mid-stroke** missed that stroke's `stroke_start`, so it
   renders the tail of it in a default colour until the stroke is redrawn from history.
 - **Concurrent strokes on different workers can tie on `seq`.** Each worker allocates

@@ -71,6 +71,9 @@ class StrokeStore(Protocol):
     async def save_stroke(self, room: str, stroke: StrokeData) -> None:
         """Persist one finished stroke, trimming the room to its cap."""
 
+    async def delete_stroke(self, room: str, user_id: str, stroke_id: str) -> None:
+        """Drop one stroke, when its author takes it back."""
+
     async def clear_room(self, room: str) -> None:
         """Drop every stroke on a board."""
 
@@ -94,6 +97,9 @@ class NullStrokeStore:
         return [], 1
 
     async def save_stroke(self, room: str, stroke: StrokeData) -> None:
+        return None
+
+    async def delete_stroke(self, room: str, user_id: str, stroke_id: str) -> None:
         return None
 
     async def clear_room(self, room: str) -> None:
@@ -220,6 +226,14 @@ class SQLiteStrokeStore:
                 "INSERT INTO rooms (name, updated_at) VALUES (?, ?) "
                 "ON CONFLICT(name) DO UPDATE SET updated_at = excluded.updated_at",
                 (room, now),
+            )
+            await self._conn.commit()
+
+    async def delete_stroke(self, room: str, user_id: str, stroke_id: str) -> None:
+        async with self._lock:
+            await self._conn.execute(
+                "DELETE FROM strokes WHERE room = ? AND user_id = ? AND stroke_id = ?",
+                (room, user_id, stroke_id),
             )
             await self._conn.commit()
 

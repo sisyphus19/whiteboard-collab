@@ -95,6 +95,22 @@ class ClearBoard(_ClientFrame):
     type: Literal["clear"]
 
 
+class Undo(_ClientFrame):
+    """Take back the sender's own most recent stroke.
+
+    The frame carries no stroke id: the server picks the stroke from the
+    sending connection, so a client cannot undo anybody else's work.
+    """
+
+    type: Literal["undo"]
+
+
+class Redo(_ClientFrame):
+    """Put back the sender's own most recently undone stroke."""
+
+    type: Literal["redo"]
+
+
 class Ping(_ClientFrame):
     """Liveness probe; answered with :class:`Pong`."""
 
@@ -102,7 +118,7 @@ class Ping(_ClientFrame):
 
 
 ClientMessage: TypeAlias = Annotated[
-    Union[StrokeStart, StrokePoints, StrokeEnd, ClearBoard, Ping],
+    Union[StrokeStart, StrokePoints, StrokeEnd, ClearBoard, Undo, Redo, Ping],
     Field(discriminator="type"),
 ]
 
@@ -135,6 +151,9 @@ class StrokeData(BaseModel):
     points: list[Point]
     done: bool = False
     seq: int = Field(default=0, exclude=True)
+    #: Taken back by its author. Excluded from serialisation: undone strokes
+    #: are left out of history rather than sent and filtered by the client.
+    undone: bool = Field(default=False, exclude=True)
 
 
 class Limits(BaseModel):
@@ -193,6 +212,22 @@ class RelayedStrokeEnd(BaseModel):
 class Cleared(BaseModel):
     type: Literal["cleared"] = "cleared"
     user_id: str
+
+
+class Undone(BaseModel):
+    """A stroke was taken back by its author; stop drawing it."""
+
+    type: Literal["undone"] = "undone"
+    user_id: str
+    stroke_id: str
+
+
+class Redone(BaseModel):
+    """A stroke was put back by its author; draw it again."""
+
+    type: Literal["redone"] = "redone"
+    user_id: str
+    stroke_id: str
 
 
 class Pong(BaseModel):

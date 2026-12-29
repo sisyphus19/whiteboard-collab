@@ -148,6 +148,7 @@ class Room:
         self, user_id: str, stroke_id: str, color: str, width: int, tool: Tool, point: Point
     ) -> None:
         """Record a new stroke, evicting the oldest if the buffer is full."""
+        self.drop_undone(user_id)
         key = self.stroke_key(user_id, stroke_id)
         self.strokes[key] = StrokeData(
             stroke_id=stroke_id,
@@ -187,6 +188,7 @@ class Room:
         seq: int,
     ) -> None:
         """Record a stroke begun on another worker, keeping its draw order."""
+        self.drop_undone(user_id)
         key = self.stroke_key(user_id, stroke_id)
         self.strokes[key] = StrokeData(
             stroke_id=stroke_id,
@@ -236,6 +238,55 @@ class Room:
         stroke.done = True
         return stroke
 
+    def undo(self, user_id: str) -> StrokeData | None:
+        """Take back ``user_id``'s most recent finished stroke.
+
+        The caller supplies the author, which comes from the connection, so one
+        participant can never undo another's work.  A stroke still being drawn
+        is skipped.
+
+        Returns:
+            The stroke that was taken back, or ``None`` if there was none.
+        """
+        for stroke in reversed(self.strokes.values()):
+            if stroke.user_id == user_id and stroke.done and not stroke.undone:
+                stroke.undone = True
+                return stroke
+        return None
+
+    def redo(self, user_id: str) -> StrokeData | None:
+        """Put back ``user_id``'s most recently undone stroke.
+
+        Undo always takes the newest stroke first, so an author's undone
+        strokes are the tail of their work and the oldest of them is the one
+        undone most recently.
+        """
+        for stroke in self.strokes.values():
+            if stroke.user_id == user_id and stroke.undone:
+                stroke.undone = False
+                return stroke
+        return None
+
+    def drop_undone(self, user_id: str) -> None:
+        """Discard an author's undone strokes, ending their redo stack.
+
+        Drawing again after undoing is what triggers this, matching how an
+        editor forgets the redo stack once you make a fresh edit.  The rows
+        were already deleted from the store when they were undone.
+        """
+        for key in [
+            key
+            for key, stroke in self.strokes.items()
+            if stroke.user_id == user_id and stroke.undone
+        ]:
+            del self.strokes[key]
+
+    def set_undone(self, user_id: str, stroke_id: str, undone: bool) -> None:
+        """Apply an undo or redo that happened on another worker."""
+        stroke = self.strokes.get(self.stroke_key(user_id, stroke_id))
+        if stroke is not None:
+            stroke.undone = undone
+
     def close_open_strokes(self, user_id: str) -> list[StrokeData]:
         """Finish any strokes left open by a departing participant.
 
@@ -254,7 +305,8 @@ class Room:
         self.next_seq = 1
 
     def history(self) -> list[StrokeData]:
-        return list(self.strokes.values())
+        """The board as it stands, which excludes strokes their authors undid."""
+        return [stroke for stroke in self.strokes.values() if not stroke.undone]
 
     def members(self) -> list[UserInfo]:
         return [conn.info for conn in self.connections.values()]
@@ -379,6 +431,13 @@ class RoomManager:
         except Exception:  # pragma: no cover - storage must not break drawing
             logger.exception("failed to persist stroke %s in %s", stroke.stroke_id, room_name)
 
+    async def forget_stroke(self, room_name: str, stroke: StrokeData) -> None:
+        """Remove one undone stroke from the store."""
+        try:
+            await self.store.delete_stroke(room_name, stroke.user_id, stroke.stroke_id)
+        except Exception:  # pragma: no cover - storage must not break drawing
+            logger.exception("failed to delete stroke %s in %s", stroke.stroke_id, room_name)
+
     async def forget(self, room_name: str) -> None:
         """Drop a board's stored strokes after it has been cleared."""
         try:
@@ -445,6 +504,10 @@ class RoomManager:
                 )
             case "stroke_end":
                 room.end_stroke(frame["user_id"], frame["stroke_id"])
+            case "undone":
+                room.set_undone(frame["user_id"], frame["stroke_id"], True)
+            case "redone":
+                room.set_undone(frame["user_id"], frame["stroke_id"], False)
             case "cleared":
                 room.clear()
             case _:

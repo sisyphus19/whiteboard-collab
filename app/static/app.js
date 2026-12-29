@@ -35,6 +35,8 @@
   const sizePreviewEl = document.getElementById("size-preview");
   const penBtn = document.getElementById("pen");
   const eraserBtn = document.getElementById("eraser");
+  const undoBtn = document.getElementById("undo");
+  const redoBtn = document.getElementById("redo");
   const clearBtn = document.getElementById("clear");
   const shareBtn = document.getElementById("share");
   const hintEl = document.getElementById("hint");
@@ -129,7 +131,7 @@
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.restore();
     for (const stroke of state.strokes.values()) {
-      drawSegment(stroke, 1);
+      if (!stroke.undone) drawSegment(stroke, 1);
     }
   }
 
@@ -218,6 +220,7 @@
       clearInterval(state.pingTimer);
       canvas.style.cursor = "not-allowed";
       state.active = null;
+      updateHistoryButtons();
       const delay = Math.min(
         RECONNECT_MAX_MS,
         RECONNECT_BASE_MS * 2 ** state.reconnectAttempts,
@@ -245,6 +248,7 @@
         canvas.style.cursor = "crosshair";
         renderPeers();
         redrawAll();
+        updateHistoryButtons();
         break;
       }
       case "user_joined":
@@ -256,6 +260,7 @@
         renderPeers();
         break;
       case "stroke_start": {
+        dropUndone(msg.user_id);
         state.strokes.set(strokeKey(msg.user_id, msg.stroke_id), {
           color: msg.color,
           width: msg.width,
@@ -275,9 +280,26 @@
       }
       case "stroke_end":
         break;
+      case "undone": {
+        const stroke = state.strokes.get(strokeKey(msg.user_id, msg.stroke_id));
+        if (!stroke) return;
+        stroke.undone = true;
+        redrawAll();
+        updateHistoryButtons();
+        break;
+      }
+      case "redone": {
+        const stroke = state.strokes.get(strokeKey(msg.user_id, msg.stroke_id));
+        if (!stroke) return;
+        stroke.undone = false;
+        redrawAll();
+        updateHistoryButtons();
+        break;
+      }
       case "cleared":
         state.strokes.clear();
         redrawAll();
+        updateHistoryButtons();
         break;
       case "error":
         console.warn("server rejected a frame:", msg.code, msg.detail);
@@ -313,8 +335,10 @@
     };
 
     state.active = { strokeId, stroke };
+    dropUndone(state.userId);
     state.strokes.set(strokeKey(state.userId, strokeId), stroke);
     drawSegment(stroke, 1);
+    updateHistoryButtons();
 
     send({
       type: "stroke_start",
@@ -417,6 +441,26 @@
     updateSizePreview();
   }
 
+  /** Discard an author's undone strokes, as the server does on a new stroke. */
+  function dropUndone(userId) {
+    for (const [key, stroke] of state.strokes) {
+      if (stroke.undone && key.startsWith(`${userId}:`)) state.strokes.delete(key);
+    }
+  }
+
+  /** Enable undo and redo only when this user has something of their own. */
+  function updateHistoryButtons() {
+    let undoable = 0;
+    let redoable = 0;
+    for (const [key, stroke] of state.strokes) {
+      if (!key.startsWith(`${state.userId}:`)) continue;
+      if (stroke.undone) redoable += 1;
+      else undoable += 1;
+    }
+    undoBtn.disabled = !state.connected || undoable === 0;
+    redoBtn.disabled = !state.connected || redoable === 0;
+  }
+
   function updateSizePreview() {
     const scale = 0.18 + (state.width / 64) * 0.82;
     sizePreviewEl.style.transform = `scale(${scale.toFixed(3)})`;
@@ -431,6 +475,9 @@
   pickerEl.addEventListener("input", () => selectColor(pickerEl.value));
   penBtn.addEventListener("click", () => setTool("pen"));
   eraserBtn.addEventListener("click", () => setTool("eraser"));
+
+  undoBtn.addEventListener("click", () => send({ type: "undo" }));
+  redoBtn.addEventListener("click", () => send({ type: "redo" }));
 
   clearBtn.addEventListener("click", () => {
     if (!state.connected) return;
@@ -453,6 +500,17 @@
 
   window.addEventListener("keydown", (event) => {
     if (event.target instanceof HTMLInputElement) return;
+    if (event.ctrlKey || event.metaKey) {
+      const key = event.key.toLowerCase();
+      if (key === "z") {
+        event.preventDefault();
+        send({ type: event.shiftKey ? "redo" : "undo" });
+      } else if (key === "y") {
+        event.preventDefault();
+        send({ type: "redo" });
+      }
+      return;
+    }
     if (event.key === "p" || event.key === "P") setTool("pen");
     if (event.key === "e" || event.key === "E") setTool("eraser");
   });

@@ -25,6 +25,8 @@ from app.protocol import (
     Limits,
     Ping,
     Pong,
+    Redo,
+    Redone,
     RelayedStrokeEnd,
     RelayedStrokePoints,
     RelayedStrokeStart,
@@ -32,6 +34,8 @@ from app.protocol import (
     StrokeEnd,
     StrokePoints,
     StrokeStart,
+    Undo,
+    Undone,
     UserJoined,
     Welcome,
 )
@@ -206,6 +210,29 @@ def create_app(
                 await manager.dispatch(room, payload, exclude=conn.user_id)
                 # Write through only once a stroke is complete.
                 await manager.persist(room.name, stroke)
+
+            case Undo():
+                # The author comes from the connection, never from the frame,
+                # so nobody can undo anybody else's work.
+                undone = room.undo(conn.user_id)
+                if undone is None:
+                    return
+                payload = Undone(
+                    user_id=conn.user_id, stroke_id=undone.stroke_id
+                ).model_dump_json()
+                # Sent to the sender too: it needs to know which stroke went.
+                await manager.dispatch(room, payload)
+                await manager.forget_stroke(room.name, undone)
+
+            case Redo():
+                redone = room.redo(conn.user_id)
+                if redone is None:
+                    return
+                payload = Redone(
+                    user_id=conn.user_id, stroke_id=redone.stroke_id
+                ).model_dump_json()
+                await manager.dispatch(room, payload)
+                await manager.persist(room.name, redone)
 
             case ClearBoard():
                 room.clear()
