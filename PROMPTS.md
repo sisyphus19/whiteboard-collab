@@ -164,7 +164,7 @@ protocol:
   other's untouched; the buttons enabled and disabled per participant; the keyboard
   shortcuts matched the buttons.
 
-Three bugs were found this way rather than by reading code. A closing socket's
+Four bugs were found this way rather than by reading code. A closing socket's
 cancel scope aborted the "user left" publish to other workers. `busy_timeout` was
 set after `journal_mode=WAL`, so two workers starting simultaneously raced for the
 database lock. And the fix for the first had a fault of its own: cancellation
@@ -173,3 +173,12 @@ dying socket was cancelled along with it, and the cancellation could surface lat
 from a socket that had already closed. That one appeared as a test failing about
 one run in fifteen, and was found by running the suite repeatedly rather than
 once.
+
+The fourth came from outside this session entirely: the app was run on a Windows
+machine that had installed exactly what `requirements.txt` lists, and would not
+start, because `app/bus.py` imported the optional `redis` package at module
+level. Every test had passed, because a test-only dependency pulls `redis` in —
+so each environment that ran the suite also happened to have the package. The
+import is now made on first use, two tests cover it in a subprocess with `redis`
+blocked, and a virtualenv built from `requirements.txt` alone was used to confirm
+the app imports, starts and serves.
