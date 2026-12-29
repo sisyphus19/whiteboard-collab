@@ -194,3 +194,83 @@ def test_use_before_connect_is_an_error() -> None:
     bus = RedisMessageBus("redis://fake")
     with pytest.raises(RuntimeError):
         run(lambda: bus.members("room"))
+
+
+# ---------------------------------------------------------------------------
+# redis is an optional dependency
+
+
+#: Blocks the redis package, then imports the app the way uvicorn does.
+#: Run in a subprocess because the package is installed in this environment
+#: (fakeredis depends on it), so the import has to be prevented, not uninstalled.
+_IMPORT_WITHOUT_REDIS = """
+import sys
+
+
+class _NoRedis:
+    def find_spec(self, name, path=None, target=None):
+        if name == "redis" or name.startswith("redis."):
+            raise ModuleNotFoundError("No module named 'redis'")
+        return None
+
+
+sys.meta_path.insert(0, _NoRedis())
+for module in [m for m in sys.modules if m == "redis" or m.startswith("redis.")]:
+    del sys.modules[module]
+
+import app.main  # noqa: F401
+from app.bus import build_bus
+
+assert type(build_bus("")).__name__ == "LocalMessageBus"
+print("imported without redis")
+"""
+
+
+def test_app_imports_without_the_redis_package() -> None:
+    """A single-process run must not need redis installed.
+
+    requirements.txt deliberately leaves redis out, so importing it at module
+    level stopped the app from starting at all for anyone who installed only
+    the listed dependencies.
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    result = subprocess.run(
+        [sys.executable, "-c", _IMPORT_WITHOUT_REDIS],
+        cwd=Path(__file__).resolve().parent.parent,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert "imported without redis" in result.stdout
+
+
+def test_redis_bus_explains_the_missing_package() -> None:
+    """Setting the URL without the package gives advice, not an import error."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = _IMPORT_WITHOUT_REDIS.replace(
+        'print("imported without redis")',
+        """
+import asyncio
+
+try:
+    asyncio.run(build_bus("redis://localhost:6379/0").connect())
+except RuntimeError as exc:
+    print(exc)
+""",
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parent.parent,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "pip install redis" in result.stdout

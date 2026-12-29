@@ -38,6 +38,10 @@ uvicorn app.main:app --reload
 Open <http://127.0.0.1:8000> in two browser windows and draw. Append `?room=design`
 to put people on a separate board; **Copy link** copies the current board's URL.
 
+Those four lines are the whole setup: no database to create, no Redis, no build
+step. `redis` is not in `requirements.txt` on purpose — it is needed only for the
+multi-worker mode below, and the app does not import it otherwise.
+
 ## Features
 
 **Core**
@@ -112,11 +116,19 @@ for the original ephemeral behaviour.
 ### Running more than one worker
 
 By default a worker holds its boards in its own memory, so two workers mean two
-unrelated boards. Point them at Redis and they share one:
+unrelated boards. Point them at Redis and they share one — this is the one mode
+that needs a package beyond `requirements.txt`, and a running Redis:
+
+```bash
+pip install redis
+```
 
 ```bash
 WHITEBOARD_REDIS_URL=redis://localhost:6379/0 uvicorn app.main:app --workers 4
 ```
+
+Set the URL without installing the package and startup stops with a message
+saying so, rather than an import error.
 
 Every relayed frame is published to a per-room channel, so a worker receives
 traffic only for the boards it hosts. Receiving workers apply the frame to their
@@ -218,7 +230,7 @@ stack once you make a fresh edit. A stroke still being drawn is never undone.
 | `WHITEBOARD_PERSISTENCE` | `1` | Set to `0` for ephemeral boards (no database) |
 | `WHITEBOARD_DB_PATH` | `whiteboard.db` | SQLite file holding finished strokes |
 | `WHITEBOARD_RETENTION_DAYS` | `30` | Boards untouched this long are purged at startup; `0` disables purging |
-| `WHITEBOARD_REDIS_URL` | *(empty — single process)* | Redis connection for sharing boards between workers |
+| `WHITEBOARD_REDIS_URL` | *(empty — single process)* | Redis connection for sharing boards between workers; needs `pip install redis` |
 
 ## Tests
 

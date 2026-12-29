@@ -22,12 +22,18 @@ import json
 import logging
 import secrets
 from collections.abc import Awaitable, Callable
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from pydantic import BaseModel
-from redis.asyncio import Redis
 
 from app.protocol import UserInfo
+
+if TYPE_CHECKING:  # pragma: no cover - import only for type checking
+    # redis is an optional dependency: the single-process default never needs
+    # it, so it must not be imported when the module is loaded.  Annotations
+    # are strings here (``from __future__ import annotations``), so naming the
+    # type costs nothing at runtime.
+    from redis.asyncio import Redis
 
 logger = logging.getLogger(__name__)
 
@@ -169,9 +175,27 @@ class RedisMessageBus:
     def alive_key(instance: str) -> str:
         return f"{ALIVE_KEY_PREFIX}{instance}"
 
+    @staticmethod
+    def _redis_class() -> type[Redis]:
+        """Import redis on first use, with a readable error when it is absent.
+
+        Installing redis is only required for multi-worker fan-out, so the
+        import happens here rather than at module level: a single-process run
+        must not need the package at all.
+        """
+        try:
+            from redis.asyncio import Redis
+        except ModuleNotFoundError as exc:  # pragma: no cover - env-specific
+            raise RuntimeError(
+                "WHITEBOARD_REDIS_URL is set, but the 'redis' package is not "
+                "installed. Install it with 'pip install redis', or unset "
+                "WHITEBOARD_REDIS_URL to run as a single process."
+            ) from exc
+        return Redis
+
     async def connect(self) -> None:
         if self._client is None:
-            self._client = Redis.from_url(self.url, decode_responses=True)
+            self._client = self._redis_class().from_url(self.url, decode_responses=True)
         await self._client.ping()
         self._pubsub = self._client.pubsub()
         # Subscribing to the control channel establishes the connection, so
