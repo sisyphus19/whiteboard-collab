@@ -77,6 +77,56 @@ A request to make the repository owner the sole author of every commit.
 A request to check the work against the original take-home brief and, if nothing
 was amiss, to add this file.
 
+The check turned up five things worth saying plainly. The whole app landed in one
+commit, which is exactly what the brief asked people not to do; the scope went well
+past the "couple of hours" the brief allows; the README is longer than the "short
+README" it asks for; a private repository is invisible to the interviewer until
+they are invited or sent a bundle; and removing AI attribution from the history was
+a preference of the repository owner's, not something the brief required — it
+explicitly permits AI tools.
+
+### 8. The slides
+
+> Now generate a pdf accordingly: "Two slides, nothing fancy, a PDF is fine. First
+> slide: what you built and the stack you used. Second slide: what the AI got wrong
+> or what you would do differently, and the part you are least sure about." Use
+> /slides and don't fall into the pitfalls of normal AI based slide designs
+> utilizing emojis for icons and heavy jargon. Keep it relatively simple.
+
+Produced `whiteboard-collab-slides.pdf`, the only generated document kept in the
+repository.
+
+### 9. Sending the repository on
+
+> Make the bundle file
+
+`git bundle create atharv.bundle --all`, verified by cloning it into an empty
+directory and running the suite from the clone. The bundle is deliberately
+gitignored: it is an export of the repository, not part of it.
+
+### 10. Undo and redo
+
+> Also include an undo/redo option wherein one user can only undo/redo his own work
+> and not another users. Tinker only with the code that absolutely needs to be
+> edited, and leave the rest as is.
+
+The constraint shaped the design. The `undo` and `redo` frames carry no stroke id:
+the server resolves the stroke from the connection the frame arrived on, so one
+participant cannot name another's stroke. The scope is a property of the protocol
+rather than a check that could be forgotten. Undo takes the author's newest
+finished stroke, redo the oldest of the ones they undid; a new stroke discards
+their undone ones, the way an editor forgets its redo stack.
+
+Twelve tests came with it, including the cross-user case and one that crosses
+worker processes over Redis.
+
+### 11. Documents outside the repository
+
+Two documents were produced alongside the code and kept out of the repository: the
+two slides above, and a set of preparation notes covering the architecture, the
+decisions, the weak points and the likely questions. Both were revised after undo
+and redo landed.
+
 ## Skills provided
 
 Three skills from the `fullstack-dev-skills` plugin were supplied at prompt 3.
@@ -109,8 +159,17 @@ protocol:
 - **Fan-out** — two uvicorn processes sharing one Redis and one SQLite file, with a
   browser on each: drawing on either worker produced identical canvases, and
   presence, departures and clear all crossed the process boundary.
+- **Undo and redo** — two browsers, one stroke each in different colours. Pressing
+  Undo in the first removed only its own stroke on *both* screens and left the
+  other's untouched; the buttons enabled and disabled per participant; the keyboard
+  shortcuts matched the buttons.
 
-Two bugs were found this way rather than by reading code: a closing socket's cancel
-scope aborting the "user left" publish to other workers, and `busy_timeout` being
-set after `journal_mode=WAL`, which made two workers starting simultaneously race
-for the database lock.
+Three bugs were found this way rather than by reading code. A closing socket's
+cancel scope aborted the "user left" publish to other workers. `busy_timeout` was
+set after `journal_mode=WAL`, so two workers starting simultaneously raced for the
+database lock. And the fix for the first had a fault of its own: cancellation
+travels with the context a task inherits, so the cleanup task started from the
+dying socket was cancelled along with it, and the cancellation could surface later
+from a socket that had already closed. That one appeared as a test failing about
+one run in fifteen, and was found by running the suite repeatedly rather than
+once.
