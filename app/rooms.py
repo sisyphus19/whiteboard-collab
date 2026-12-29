@@ -18,6 +18,7 @@ stalling the broadcast for everyone else.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import itertools
 import json
 import logging
@@ -391,16 +392,25 @@ class RoomManager:
         return self._rooms.get(room_name)
 
     # -- background work ----------------------------------------------------
-    def spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+    def spawn(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         """Run a coroutine outside the caller's cancel scope.
 
         A disconnecting socket is cancelled as it closes, which would abort any
         ``await`` in its teardown — including the Redis publish that tells other
         workers somebody left.  Departure work therefore runs detached.
+
+        The task is given a fresh context deliberately.  Cancel scopes are
+        context-local, so a task started from the dying socket would inherit its
+        scope and be cancelled along with it — and the cancellation could then
+        escape into the server's task machinery after the socket had gone.
+
+        Returns:
+            The task, so a caller can wait for it through :func:`asyncio.shield`.
         """
-        task = asyncio.create_task(coro)
+        task = asyncio.create_task(coro, context=contextvars.Context())
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+        return task
 
     async def drain(self, timeout: float = 5.0) -> None:
         """Wait for detached cleanup to finish, at shutdown."""

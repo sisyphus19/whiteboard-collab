@@ -128,10 +128,12 @@ heartbeat key expires.
 
 Two details worth knowing:
 
-* **Departure is detached.** A closing socket is cancelled as it unwinds, which
-  aborts any `await` in its teardown — including the publish that tells other
-  workers somebody left. Departure cleanup therefore runs as a tracked
-  background task, drained at shutdown.
+* **Departure is detached and shielded.** A closing socket is cancelled as it
+  unwinds, which aborts any `await` in its teardown — including the publish that
+  tells other workers somebody left. Departure cleanup runs as a tracked
+  background task with its own context, and the handler waits on it through
+  `asyncio.shield`, so cancellation neither aborts the work nor escapes from a
+  socket that has already gone. Outstanding tasks are drained at shutdown.
 * **`busy_timeout` is set before `journal_mode=WAL`.** Switching to WAL takes a
   brief exclusive lock, so two workers starting at the same instant would
   otherwise race and one would fail with `database is locked`.

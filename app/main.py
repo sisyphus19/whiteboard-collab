@@ -293,9 +293,14 @@ def create_app(
             # Starlette raises RuntimeError when sending on an already-closed socket.
             logger.info("socket closed for %s: %s", conn.user_id, group.exceptions[0])
         finally:
-            # Detached: this task is being cancelled, and the departure notice
-            # still has to reach the other workers.
-            manager.spawn(manager.depart(room_name, room, conn))
+            # The departure notice still has to reach the other workers, but
+            # this task is being cancelled as the socket closes.  Run the
+            # cleanup detached and shield the wait, so cancellation neither
+            # aborts the work nor escapes from a socket that has already gone.
+            try:
+                await asyncio.shield(manager.spawn(manager.depart(room_name, room, conn)))
+            except asyncio.CancelledError:
+                pass
 
     return application
 
